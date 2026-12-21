@@ -51,6 +51,57 @@ Every stream object returned by these endpoints has this shape:
 | `streamed_amount` / `withdrawable_amount` | string (i128) | Computed live -- see [Streaming Math](/docs/concepts/streaming-math). |
 | `progress_percent` | number | Integer 0-100, `streamed_amount / total_amount * 100`, rounded down. `0` when `total_amount` is `0`. |
 
+### An amount string that exceeds JavaScript's safe integer range
+
+Every amount field (`total_amount`, `withdrawn`, `streamed_amount`,
+`withdrawable_amount`) is backed by the contract's `i128`, which can hold
+values far larger than `Number.MAX_SAFE_INTEGER` (`9007199254740991`, or
+2<sup>53</sup>-1). The API serializes all four as JSON strings specifically
+so a value like this round-trips exactly:
+
+```json
+{
+  "id": "42",
+  "total_amount": "100000000000000000000",
+  "withdrawn": "0",
+  "streamed_amount": "0",
+  "withdrawable_amount": "0"
+}
+```
+
+`100000000000000000000` (10<sup>20</sup>) is about eleven thousand times
+larger than `Number.MAX_SAFE_INTEGER`. Because the field is a JSON *string*,
+not a JSON *number*, `JSON.parse` never routes it through IEEE-754 at all --
+the danger only appears the moment your own code converts it:
+
+```typescript
+const res = await fetch("http://localhost:8080/streams/42");
+const stream = await res.json();
+
+typeof stream.total_amount; // "string" -- untouched by JSON.parse's number coercion
+stream.total_amount;        // "100000000000000000000", byte-for-byte what the API sent
+
+// WRONG: routes the value through a 64-bit float. For a value this large the
+// result isn't even close -- Number() rounds to the nearest representable
+// double, silently discarding the low-order digits.
+const broken = Number(stream.total_amount);
+String(broken); // "100000000000000000000" happens to print the same here,
+                 // but the underlying float is no longer the exact integer --
+                 // adding 1 to it, for example, returns the same float back.
+
+// RIGHT: BigInt has no magnitude limit, so the value survives everything,
+// including arithmetic.
+const exact = BigInt(stream.total_amount);
+exact.toString() === stream.total_amount; // true, for any i128 value
+```
+
+A robust client should treat every amount field as an opaque string end to
+end -- displayed as-is or formatted via a BigInt-aware decimal library -- and
+should only ever call `BigInt(value)`, never `Number(value)` or `+value`, at
+the point where it actually needs to compute with one. See [Integration
+Guide: don't do arithmetic on these fields as numbers](/docs/integration#querying-the-api)
+for the same rule applied across every endpoint on this site.
+
 ## Field nullability
 
 None of the fields in the [stream view shape](#stream-view-shape) above are
@@ -262,6 +313,76 @@ curl -s "http://localhost:8080/streams?status=active&limit=20" \
   in `jq`.
 </CalloutBox>
 
+### Comparing amounts across different tokens
+
+Every amount field is a raw integer in the stream's **own token's smallest
+unit** -- stroops for the XLM SAC, or whatever base unit the token contract
+defines for anything else. `sort=total_amount` (and `sort=withdrawable_amount`)
+sorts by that raw integer with no awareness of which token each stream uses,
+because the API has no way to normalize across tokens: **this API never
+returns a token's decimals anywhere**, for `/streams` or any other endpoint --
+`decimals` is not a field on `Stream` or `StreamView`.
+
+This matters as soon as a list contains more than one token. Two streams with
+the identical raw `total_amount` of `"1000000000"` can represent wildly
+different real value: 100 XLM (7 decimals) versus 10,000,000 units of a
+2-decimal stablecoin. Sorting or comparing the raw strings/integers directly
+answers "which raw integer is bigger," not "which stream is worth more" --
+those are the same question only when every stream in the comparison shares
+one token.
+
+A client that needs the second question has to source each token's decimals
+itself -- this API doesn't have them to give. The [web app already does this
+by calling the token contract's own `decimals()` directly](/docs/web-app#custom-token-detection);
+reuse the same source (a live contract call, or a hardcoded table for a known
+set of tokens) to build a `token address -> decimals` map, then compare by
+scaling both raw amounts to a common number of decimal places **in `BigInt`**,
+never by converting to `Number` first:
+
+```typescript
+// This API never exposes a token's decimals -- source this map however fits
+// your app: a live decimals() call per token contract (see the web app's
+// "Custom token detection"), or a hardcoded table for a known set of tokens.
+const decimalsByToken: Record<string, number> = {
+  "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC": 7, // XLM SAC
+  "CABCDEFEXAMPLESTABLECOINCONTRACTADDRESSXXXXXXXXXXXXXXXXXXXX": 2, // example 2-decimal token
+};
+
+// Compares two streams by real value rather than raw integer, without ever
+// going through a float: both raw amounts are scaled up (via BigInt
+// exponentiation) to whichever token has more decimals, so the comparison
+// is between two integers denominated in the same implied unit.
+function compareByRealValue(
+  a: { total_amount: string; token: string },
+  b: { total_amount: string; token: string },
+): number {
+  const decimalsA = decimalsByToken[a.token];
+  const decimalsB = decimalsByToken[b.token];
+  if (decimalsA === undefined || decimalsB === undefined) {
+    throw new Error("missing decimals for one of these tokens");
+  }
+
+  const maxDecimals = Math.max(decimalsA, decimalsB);
+  const scaledA = BigInt(a.total_amount) * 10n ** BigInt(maxDecimals - decimalsA);
+  const scaledB = BigInt(b.total_amount) * 10n ** BigInt(maxDecimals - decimalsB);
+
+  if (scaledA < scaledB) return -1;
+  if (scaledA > scaledB) return 1;
+  return 0;
+}
+```
+
+<CalloutBox variant="warning" title="sort=total_amount is a raw-integer sort, not a value sort">
+  If every stream you're listing uses the same token, `sort=total_amount` and
+  a decimals-normalized sort agree -- the shared scale factor doesn't change
+  relative order. The two diverge the moment a list mixes tokens (an
+  unfiltered `/streams` page, for example, or `/senders/:address` for a
+  sender who has streamed more than one asset); at that point, order the raw
+  server response by whatever the server-side `sort` is for, but re-sort
+  client-side with something like `compareByRealValue` above before showing
+  it to a user as "largest stream first."
+</CalloutBox>
+
 ### Pagination recipes
 
 Each list request is a **snapshot** taken when the request is served. If new
@@ -462,6 +583,72 @@ Address path parameters on `/senders/:address` and `/recipients/:address` are
 validated: anything that is not a well-formed `G...` account or `C...`
 contract strkey returns `400 bad_request` instead of an empty list.
 
+### Refreshing ledger-derived fields without discarding a cached stream
+
+Four fields on every [stream view](#stream-view-shape) are recomputed fresh
+on every single request, straight from the current ledger: `streamed_amount`,
+`withdrawable_amount`, and `progress_percent` (as the previous section
+describes), **and also `status`** -- `status` in the response is always the
+*effective* status (see [Effective status](#effective-status)), derived from
+`current_ledger` on every read, not the raw value the indexer last stored
+from an on-chain event. These four are the only fields that can change
+between two reads of the same stream with no intervening event at all --
+purely because ledgers advanced.
+
+Every other field on the view -- `id`, `sender`, `recipient`, `token`,
+`total_amount`, `start_ledger`, `end_ledger`, `cliff_ledger`, `cancellable`,
+`created_at`, and `withdrawn` -- only changes in response to a real on-chain
+event (a withdrawal bumps `withdrawn`; a cancellation freezes `status` and
+the three computed fields permanently). None of those seven is time-derived:
+they're safe to treat as a stable identity for a stream you're caching, keyed
+as [Stream IDs are scoped to one deployment](#stream-ids-are-scoped-to-one-deployment)
+already describes.
+
+This API has no field-selecting query parameter -- there's no way to ask for
+just the four live fields without the rest. "Refreshing separately" in
+practice means still calling the same `GET /streams/:id`, but merging the
+response into your cache so only the fields that could plausibly have
+changed actually overwrite anything, which keeps a stable object identity for
+anything (a rendered list row, a React state object) holding a reference to
+the cached stream:
+
+```typescript
+const cache = new Map<string, StreamView>();
+
+async function refreshStream(baseUrl: string, id: string): Promise<StreamView> {
+  const res = await fetch(`${baseUrl}/streams/${encodeURIComponent(id)}`);
+  const fresh: StreamView = await res.json();
+
+  const cached = cache.get(id);
+  if (!cached) {
+    cache.set(id, fresh);
+    return fresh;
+  }
+
+  // Only the ledger-derived fields (plus `withdrawn`, which moves on a real
+  // withdraw event) are ever actually new information for an already-cached
+  // stream; everything else on `fresh` is identical to `cached` unless the
+  // stream was cancelled, which `status` already captures.
+  const merged: StreamView = {
+    ...cached,
+    status: fresh.status,
+    withdrawn: fresh.withdrawn,
+    streamed_amount: fresh.streamed_amount,
+    withdrawable_amount: fresh.withdrawable_amount,
+    progress_percent: fresh.progress_percent,
+  };
+  cache.set(id, merged);
+  return merged;
+}
+```
+
+A poller that only cares about the four live fields staying fresh can call
+`refreshStream` on a short interval for whichever stream ids are currently
+on screen, while treating the stream's `id` itself (and the composite
+`(stream_contract_id, id)` cache key built from it) as a value that never
+needs to be refetched to stay valid -- it was assigned once, on-chain, at
+creation.
+
 ### A scheduled stream's accrual can stay `0` for several ledgers after it goes active
 
 A stream's `status` moving from `pending` to `active` means `current_ledger
@@ -608,6 +795,56 @@ http://localhost:8080/streams?status=active&sort=withdrawable_amount&order=desc&
 This matches the earlier `curl` and `jq` examples byte-for-byte for these
 particular values -- the encoding-aware approach only matters once a value
 could contain a character that is special in a query string.
+
+## A wallet that is both a sender and a recipient
+
+`GET /senders/:address` and `GET /recipients/:address` each apply exactly one
+filter: the first keeps streams where `sender == address`, the second keeps
+streams where `recipient == address`. Neither endpoint looks at the other
+field at all, so nothing about this API's existing behavior stops the same
+address from showing up in both lists -- this is already true today, and
+documenting it here doesn't change anything about how either endpoint
+filters.
+
+**Dual-role example:** wallet `W` is the `sender` on stream `5` and the
+`recipient` on stream `9` -- two separate streams, nothing self-referential.
+
+```bash
+curl -s http://localhost:8080/senders/W    | jq -r '.[].id'    # -> 5
+curl -s http://localhost:8080/recipients/W | jq -r '.[].id'    # -> 9
+curl -s http://localhost:8080/streams      | jq -r '.[].id'    # -> ... 9 ... 5 ... (and anything else)
+```
+
+Each call returns exactly the streams its own filter matches -- `/senders/W`
+never leaks a stream where `W` is only the recipient, and vice versa. Walking
+the unfiltered `/streams` list instead returns both, with no field indicating
+which role `W` played in each; you determine that yourself by comparing the
+response's `sender` and `recipient` against the address you care about,
+since [the stream view shape](#stream-view-shape) has no dedicated "role"
+field:
+
+```typescript
+type Role = "sender" | "recipient" | "both";
+
+function roleOf(stream: { sender: string; recipient: string }, address: string): Role {
+  const isSender = stream.sender === address;
+  const isRecipient = stream.recipient === address;
+  if (isSender && isRecipient) return "both";
+  if (isSender) return "sender";
+  if (isRecipient) return "recipient";
+  throw new Error(`${address} is neither the sender nor the recipient of this stream`);
+}
+```
+
+**Self-stream case:** whether the contract itself permits a single stream
+where `sender` and `recipient` are the same address is a contract-level rule
+this API doesn't enforce or relax either way -- check the [contract
+reference](/docs/contracts/stream) for whether `create_stream` allows that.
+If it does, this API's filtering still applies exactly as above: that one
+stream would appear in both `GET /senders/W` and `GET /recipients/W`
+independently, and `roleOf` above would report `"both"` for it, because each
+endpoint only ever checks its own single field against the address, with no
+special case for `sender === recipient`.
 
 ## `GET /streams`
 
