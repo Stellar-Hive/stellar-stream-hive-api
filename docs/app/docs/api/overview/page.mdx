@@ -34,6 +34,84 @@ By default it binds to `http://localhost:8080`. Every example on these API
 reference pages uses `http://localhost:8080` as the base URL -- substitute
 your own deployment's host.
 
+## Network identity and deployment configuration
+
+The API does not infer or publish a network identity. There is no network name or
+network passphrase in the API response, and the API's data fields do not include
+the RPC endpoint or contract id that produced them. Network identity therefore
+comes from the deployment configuration that starts the indexer:
+
+| Setting | Role |
+|---|---|
+| `SOROBAN_RPC_URL` | Selects the RPC and, by implication, the network. The default is the public Stellar testnet RPC. |
+| `STREAM_CONTRACT_ID` | Selects the deployed Stream contract. This value is network-specific and must be a valid `C...` strkey. |
+| API base URL | Identifies the indexer instance that returns the HTTP data. It is not a network identifier by itself. |
+
+The canonical deployment list is
+[DEPLOYMENTS.md](https://github.com/Stellar-Hive/stellar-stream-hive-contract/blob/main/DEPLOYMENTS.md)
+in the contracts repository. Copy the contract id for the network you actually
+intend to run, and keep it paired with an RPC for that same network. Do not copy
+a testnet contract id into a mainnet deployment, or use mainnet RPC data with a
+testnet API base URL. Redeploying a contract creates a new id, so an old id must
+not be reused.
+
+An integration should keep these values together in one explicit deployment
+configuration, rather than treating API fields as proof of a network:
+
+```ts
+type Deployment = {
+  name: "testnet" | "mainnet";
+  apiBaseUrl: string;
+  rpcUrl: string;
+  streamContractId: string;
+};
+
+const deployment: Deployment = {
+  name: "testnet",
+  apiBaseUrl: "https://your-indexer.example",
+  rpcUrl: "https://soroban-testnet.stellar.org",
+  streamContractId: "<CONTRACT_ID_FROM_DEPLOYMENTS_MD>",
+};
+
+async function loadDeployment() {
+  const ready = await fetch(`${deployment.apiBaseUrl}/ready`).then((r) => r.json());
+
+  if (!ready.synced || !ready.contract_configured) {
+    throw new Error("Indexer is not synced or is not configured with a real contract");
+  }
+
+  // Every item returned below belongs to this indexer's configured deployment.
+  return fetch(`${deployment.apiBaseUrl}/streams`).then((r) => r.json());
+}
+```
+
+This is a safe pairing because it makes the operator's deployment decision
+explicit and then verifies that the selected indexer is ready. The API's
+`contract_configured` flag is a startup/configuration check: it proves only that
+the indexer has a valid `C...` value, not that the integrator separately
+verified that it matches the intended network. `/ready` also does not expose
+`SOROBAN_RPC_URL`, `STREAM_CONTRACT_ID`, or a network passphrase, so a client
+must not invent those values from `/streams` or `/stats` response data.
+
+When combining API responses with direct contract or wallet calls:
+
+- Use the API stream id and response fields for read-only state, and use the
+  same deployment's contract id for direct read/write calls.
+- Use the Stellar network passphrase corresponding to the deployment when a
+  wallet or SDK signs or verifies a transaction. The indexer itself has no
+  passphrase setting.
+- Do not merge streams or counts from different API base URLs or from
+  testnet/mainnet deployments.
+- Fail closed when configuration is missing or `ready.contract_configured`
+  is `false`; `/health` alone does not establish this.
+
+For the currently published testnet deployment, the contract repository's
+`DEPLOYMENTS.md` is the source of truth. [`.env.example`](https://github.com/Stellar-Hive/stellar-stream-hive-api/blob/main/api/.env.example)
+is a runnable copy of an example configuration, not a registry that is updated
+independently. The API process reads only its environment at startup: if
+`STREAM_CONTRACT_ID` is unset or is the placeholder, it runs but indexes no
+streams.
+
 ## Endpoints
 
 | Method | Path | Description |
